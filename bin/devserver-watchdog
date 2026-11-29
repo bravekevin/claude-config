@@ -1,0 +1,72 @@
+#!/bin/bash
+# 오래 놀고 있거나 메모리가 불어난 next dev 서버를 찾아 끄는 감시 스크립트(launchd 가 1시간마다 실행)
+#
+# 끄는 조건(둘 중 하나)
+#   1) 요청이 IDLE_MIN 분 넘게 없고, 접속한 브라우저 연결도 없다
+#   2) 메모리가 MEM_GB 를 넘고, 요청이 MEM_IDLE_MIN 분 넘게 없다
+# 메모리만 넘고 쓰는 중이면 끄지 않고 알림만 보낸다.
+# 사용: devserver-watchdog [--dry-run]   (DRY_RUN=1 도 같다)
+
+IDLE_MIN=${IDLE_MIN:-120}
+MEM_GB=${MEM_GB:-6}
+MEM_IDLE_MIN=${MEM_IDLE_MIN:-30}
+PATTERN=${PATTERN:-^next-server}   # 시험할 때만 바꾼다
+LOG=${LOG:-$HOME/Library/Logs/devserver-watchdog.log}
+[ "$1" = "--dry-run" ] && DRY_RUN=1
+
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; [ -t 1 ] && echo "$*"; }
+notify() { osascript -e "display notification \"$1\" with title \"개발 서버 감시\"" >/dev/null 2>&1; }
+
+# top 의 MEM 값(예: 14G, 812M, 300K)을 MB 로 바꾼다
+mem_mb() {
+  local v; v=$(top -l 1 -pid "$1" -stats mem 2>/dev/null | tail -1 | tr -d ' +-')
+  case "$v" in
+    *G) awk -v n="${v%G}" 'BEGIN{printf "%d", n*1024}' ;;
+    *M) echo "${v%M}" | cut -d. -f1 ;;
+    *K) echo 0 ;;
+    *) echo 0 ;;
+  esac
+}
+
+now=$(date +%s)
+for pid in $(pgrep -f "$PATTERN"); do
+  cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
+  [ -z "$cwd" ] && continue
+  name=$(basename "$cwd")
+
+  # 마지막 활동 = 개발 서버 로그·trace 가 마지막으로 바뀐 시각(요청·컴파일 때 갱신된다)
+  last=0
+  for f in "$cwd/.next/dev/logs/next-development.log" "$cwd/.next/dev/trace" "$cwd/.next/trace"; do
+    [ -f "$f" ] && t=$(stat -f %m "$f") && [ "$t" -gt "$last" ] && last=$t
+  done
+  [ "$last" -eq 0 ] && last=$now   # 판단 근거가 없으면 쓰는 중으로 본다
+  idle=$(( (now - last) / 60 ))
+  conns=$(lsof -nP -iTCP -sTCP:ESTABLISHED -a -p "$pid" 2>/dev/null | tail -n +2 | wc -l | tr -d ' ')
+  mem=$(mem_mb "$pid")
+  memgb=$(awk -v m="$mem" 'BEGIN{printf "%.1f", m/1024}')
+
+  reason=""
+  if [ "$idle" -ge "$IDLE_MIN" ] && [ "$conns" -eq 0 ]; then
+    reason="${idle}분 요청 없음·연결 없음"
+  elif [ "$mem" -ge $((MEM_GB * 1024)) ] && [ "$idle" -ge "$MEM_IDLE_MIN" ]; then
+    reason="메모리 ${memgb}GB·${idle}분 요청 없음"
+  fi
+
+  info="$name pid=$pid 메모리=${memgb}GB 유휴=${idle}분 연결=$conns"
+  if [ -n "$reason" ]; then
+    if [ -n "$DRY_RUN" ]; then log "[시험] 끌 대상: $info ($reason)"; continue; fi
+    ppid=$(ps -o ppid= -p "$pid" | tr -d ' ')
+    kill "$pid" 2>/dev/null
+    # 부모가 next dev 면 함께 끈다(남아 있으면 서버를 다시 띄운다)
+    ps -o command= -p "$ppid" 2>/dev/null | grep -q 'next dev' && kill "$ppid" 2>/dev/null
+    sleep 5
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+    log "끔: $info ($reason)"
+    notify "$name 개발 서버를 껐습니다($reason). 필요하면 다시 켜세요."
+  elif [ "$mem" -ge $((MEM_GB * 1024)) ]; then
+    log "경고: $info (사용 중이라 끄지 않음)"
+    notify "$name 개발 서버 메모리 ${memgb}GB. 쓰는 세션에서 재시작하세요."
+  else
+    [ -n "$DRY_RUN" ] && log "[시험] 유지: $info"
+  fi
+done
